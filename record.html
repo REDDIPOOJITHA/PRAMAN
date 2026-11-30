@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Praman voice recorder</title>
+<style>
+  body { font-family: system-ui, "Noto Sans Telugu", "Noto Sans Devanagari", sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; font-size: 18px; color: #12261c; }
+  h1 { color: #0a7a4b; margin: 0 0 8px; }
+  select, button { font: inherit; padding: 10px 14px; border-radius: 10px; border: 2px solid #0a7a4b; background: #fff; color: #0a7a4b; cursor: pointer; }
+  button.on { background: #c62828; border-color: #c62828; color: #fff; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { border: 2px solid #e8f5ee; border-radius: 12px; padding: 12px; margin: 10px 0; }
+  .row.done { border-color: #0a7a4b; background: #f3fbf6; }
+  .t { font-size: 24px; margin-bottom: 6px; }
+  small { color: #556; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .grp { margin-top: 22px; font-weight: 600; color: #0a7a4b; }
+</style>
+</head>
+<body>
+<h1>Praman voice recorder</h1>
+<p>Pick a language. For each line: press <b>Record</b>, read the line clearly in a quiet room, press <b>Stop</b>, press <b>Play</b> to check, then <b>Download</b>. Put every downloaded file into the <code>audio</code> folder of the project (the file names are already correct). Open this page at <code>http://localhost:8080/record.html</code> in Chrome.</p>
+<p><select id="lang"></select> <button id="all">Download all recorded</button></p>
+<div id="items"></div>
+
+<script src="clips.js"></script>
+<script>
+(function () {
+  var C = window.PramanClips;
+  var $ = function (id) { return document.getElementById(id); };
+  var wavs = {}, active = null;
+
+  var sel = $('lang');
+  Object.keys(C.langs).forEach(function (c) {
+    var o = document.createElement('option'); o.value = c; o.textContent = C.langs[c].name; sel.appendChild(o);
+  });
+
+  // ---- recording -> 16 kHz mono WAV (plays in every browser) ----
+  async function toWav(blob) {
+    var buf = await blob.arrayBuffer();
+    var AC = window.AudioContext || window.webkitAudioContext, ac = new AC();
+    var dec = await ac.decodeAudioData(buf); ac.close();
+    var sr = 16000, len = Math.max(1, Math.ceil(dec.duration * sr));
+    var off = new OfflineAudioContext(1, len, sr), src = off.createBufferSource();
+    src.buffer = dec; src.connect(off.destination); src.start();
+    var d = (await off.startRendering()).getChannelData(0);
+    var a = 0, b = d.length - 1, th = 0.015;                       // trim silence at both ends
+    while (a < b && Math.abs(d[a]) < th) a++;
+    while (b > a && Math.abs(d[b]) < th) b--;
+    var pad = Math.round(sr * 0.12); a = Math.max(0, a - pad); b = Math.min(d.length - 1, b + pad);
+    var s = d.subarray(a, b + 1), peak = 0, i;
+    for (i = 0; i < s.length; i++) peak = Math.max(peak, Math.abs(s[i]));
+    var gain = peak > 0.01 ? Math.min(0.9 / peak, 8) : 1;          // even out the volume
+    var n = s.length, out = new ArrayBuffer(44 + n * 2), v = new DataView(out);
+    function w(o, t) { for (var k = 0; k < t.length; k++) v.setUint8(o + k, t.charCodeAt(k)); }
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, 'data'); v.setUint32(40, n * 2, true);
+    for (i = 0; i < n; i++) { var x = Math.max(-1, Math.min(1, s[i] * gain)); v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+    return new Blob([out], { type: 'audio/wav' });
+  }
+
+  function download(name, blob) {
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+
+  async function toggle(id, row, btn, status, play, dl) {
+    if (active && active.id === id) { active.mr.stop(); return; }
+    if (active) return;
+    var stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { status.textContent = 'Microphone is blocked. Allow it in the address bar and reload.'; return; }
+    var chunks = [], mr = new MediaRecorder(stream);
+    active = { id: id, mr: mr };
+    mr.ondataavailable = function (e) { chunks.push(e.data); };
+    mr.onstop = async function () {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      active = null; btn.textContent = '● Record'; btn.classList.remove('on');
+      try {
+        wavs[id] = await toWav(new Blob(chunks));
+        status.textContent = Math.round(wavs[id].size / 1024) + ' KB recorded';
+        play.disabled = dl.disabled = false; row.classList.add('done');
+      } catch (e) { status.textContent = 'Could not read that recording, please try again.'; }
+    };
+    mr.start(); btn.textContent = '■ Stop'; btn.classList.add('on'); status.textContent = 'Recording...';
+  }
+
+  function group(key) {
+    if (/^d\d$/.test(key)) return 'Digits (say each number word)';
+    if (['perDay', 'rupees', 'daysWord', 'totalWord', 'correct'].indexOf(key) >= 0) return 'Summary words (short, separate)';
+    return 'Full lines';
+  }
+
+  function render() {
+    var code = sel.value, box = $('items'), last = '';
+    box.innerHTML = '';
+    C.order.forEach(function (key) {
+      var g = group(key);
+      if (g !== last) { var h = document.createElement('div'); h.className = 'grp'; h.textContent = g; box.appendChild(h); last = g; }
+      var name = C.fileName(code, key), id = name;
+      var row = document.createElement('div'); row.className = 'row' + (wavs[id] ? ' done' : '');
+      var t = document.createElement('div'); t.className = 't'; t.textContent = C.langs[code].lines[key];
+      var sm = document.createElement('small'); sm.textContent = name;
+      var btns = document.createElement('div'); btns.className = 'btns';
+      var rec = document.createElement('button'); rec.textContent = '● Record';
+      var play = document.createElement('button'); play.textContent = '▶ Play';
+      var dl = document.createElement('button'); dl.textContent = '⬇ Download';
+      var st = document.createElement('small'); st.textContent = wavs[id] ? Math.round(wavs[id].size / 1024) + ' KB recorded' : '';
+      play.disabled = dl.disabled = !wavs[id];
+      rec.onclick = function () { toggle(id, row, rec, st, play, dl); };
+      play.onclick = function () { new Audio(URL.createObjectURL(wavs[id])).play(); };
+      dl.onclick = function () { download(name, wavs[id]); };
+      [rec, play, dl, st].forEach(function (x) { btns.appendChild(x); });
+      [t, sm, btns].forEach(function (x) { row.appendChild(x); });
+      box.appendChild(row);
+    });
+  }
+
+  $('all').onclick = function () {
+    var ids = Object.keys(wavs), i = 0;
+    (function next() { if (i < ids.length) { download(ids[i], wavs[ids[i]]); i++; setTimeout(next, 500); } })();
+  };
+  sel.onchange = render;
+  render();
+})();
+</script>
+</body>
+</html>
